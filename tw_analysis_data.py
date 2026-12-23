@@ -2167,7 +2167,120 @@ def df_工業及服務業全體受僱員工全年總薪資統計表() -> pd.Data
     )
 
 
-# https://www.dgbas.gov.tw/News_Content.aspx?n=3602&s=235514 工業及服務業受僱員工全年總薪資中位數及分布統計結果
+def _parse_median_sheets(cache_path: Path, url: str) -> pd.DataFrame:
+    """解析中位數雙工作表（動態定位年份列，相容 113 與 114 年）"""
+    sheets = []
+    for i in range(2):
+        raw = read_excel_with_cache(
+            cache_path,
+            url,
+            lambda excel_bytes: pd.read_excel(
+                excel_bytes, engine="calamine", header=None, sheet_name=i
+            ),
+        )
+        # 動態尋找包含「XXX年」的標題列
+        header_mask = raw.apply(
+            lambda row: row.astype(str).str.strip().str.match(r"^\d+年$").any(),
+            axis=1,
+        )
+        header_idx = raw.index[header_mask][0]
+
+        data = raw.iloc[header_idx + 1 :].copy()
+        cols = raw.iloc[header_idx].fillna("").astype(str).str.strip().tolist()
+        cols[0] = "特性"
+        data.columns = cols
+
+        # 過濾出唯一的年份欄位（避免空欄位名稱衝突）
+        year_cols = list(dict.fromkeys([c for c in cols if re.match(r"^\d+年$", c)]))
+        data = data.loc[:, ["特性"] + year_cols].dropna(subset=year_cols, how="all")
+
+        # 確保取得單一 Series 進行字串過濾
+        feature_series = data.iloc[:, 0]
+        data = data[
+            feature_series.notna() & ~feature_series.astype(str).str.strip().str.startswith("註")
+        ]
+
+        data = data.set_index("特性")
+        data.columns = [int(col.split("年")[0]) + 1911 for col in data.columns]
+        data = data.replace(r"^\s*-\s*$", np.nan, regex=True).astype(float) * 10000
+        sheets.append(data)
+
+    return pd.concat(sheets)
+
+
+def _parse_quartile_sheets(cache_path: Path, url: str) -> pd.DataFrame:
+    """解析四等分位雙工作表（利用首筆資料列的 4 個有效數字精準鎖定欄位）"""
+    sheets = []
+    for i in range(2):
+        raw = read_excel_with_cache(
+            cache_path,
+            url,
+            lambda excel_bytes: pd.read_excel(
+                excel_bytes, engine="calamine", header=None, sheet_name=i
+            ),
+        )
+        # 1. 動態尋找包含「Q1」的標題列
+        q1_mask = raw.apply(lambda row: row.astype(str).str.strip().eq("Q1").any(), axis=1)
+        q1_idx = raw.index[q1_mask][0]
+
+        body = raw.iloc[q1_idx + 1 :].copy()
+        # 2. 過濾出有效資料列（排除空白列、類別標題列與表尾註解列）
+        body = body[
+            body.iloc[:, 0].notna() & ~body.iloc[:, 0].astype(str).str.strip().str.startswith("註")
+        ]
+
+        # 3. 找出資料區中「至少有 3 個有效數字」的欄位（必定剛好是 Q1, 中位數, Q3, 平均這 4 欄）
+        num_cols_idx = [
+            c
+            for c in body.columns[1:]
+            if pd.to_numeric(body[c], errors="coerce").notna().sum() >= 3
+        ]
+
+        data = body.loc[:, [0] + num_cols_idx[:4]].copy()
+        data.columns = ["特性", "Q1", "中位數", "Q3", "平均"]
+
+        for col in ["Q1", "中位數", "Q3", "平均"]:
+            data[col] = pd.to_numeric(data[col], errors="coerce")
+
+        data = data.dropna(subset=["Q1", "中位數", "Q3", "平均"], how="any").set_index("特性")
+        data = (data * 10000).round().astype(int)
+        sheets.append(data)
+
+    return pd.concat(sheets)
+
+
+def _parse_decile_sheet(cache_path: Path, url: str) -> pd.DataFrame:
+    """解析十等分位工作表（動態定位 D1~D9 欄位位置並篩選年份列）"""
+    raw = read_excel_with_cache(
+        cache_path,
+        url,
+        lambda excel_bytes: pd.read_excel(
+            excel_bytes, engine="calamine", header=None, sheet_name=0
+        ),
+    )
+    # 1. 動態尋找包含「D1」的標題列
+    d1_mask = raw.apply(lambda row: row.astype(str).str.strip().eq("D1").any(), axis=1)
+    d1_idx = raw.index[d1_mask][0]
+    d1_row = raw.iloc[d1_idx].fillna("").astype(str).str.strip()
+
+    # 2. 精準定位 D1 ~ D9（包含「D5\n(中位數)」）的欄位索引
+    decile_cols = [d1_row[d1_row.str.startswith(f"D{i}")].index[0] for i in range(1, 10)]
+
+    # 3. 擷取第 0 欄（年）與 D1 ~ D9 欄位，並只保留「XXX年」資料列
+    data = raw.iloc[d1_idx + 1 :, [0] + decile_cols].copy()
+    data.columns = ["年"] + [f"D{i}" for i in range(1, 10)]
+
+    year_mask = data["年"].astype(str).str.strip().str.match(r"^\d+年$")
+    data = data[year_mask].set_index("年")
+    data.index = [int(str(i).strip().split("年")[0]) + 1911 for i in data.index]
+
+    for col in data.columns:
+        data[col] = pd.to_numeric(data[col], errors="coerce")
+
+    return (data * 10000).round().astype(int)
+
+
+# https://www.dgbas.gov.tw/News_Content.aspx?n=3602&s=236912 工業及服務業受僱員工全年總薪資中位數及分布統計結果
 def df_工業及服務業受僱員工全年總薪資中位數及分布統計結果() -> pd.DataFrame:
     key = "工業及服務業受僱員工全年總薪資中位數及分布統計結果"
     key = sanitize_filename(key)
@@ -2175,6 +2288,13 @@ def df_工業及服務業受僱員工全年總薪資中位數及分布統計結�
     # 無法與 111 年前合併來看，因為統計方法有變
     # 需由新往舊遞減，以符合最新的項目順序
     urls = {
+        114: [
+            "https://ws.dgbas.gov.tw/001/Upload/463/relfile/10980/236912/表6　工業及服務業全年總薪資中位數-全體受僱員工按特性別分.xlsx",
+            "https://ws.dgbas.gov.tw/001/Upload/463/relfile/10980/236912/表5　工業及服務業全年總薪資中位數-本國籍全時受僱員工按特性別分.xlsx",
+            "https://ws.dgbas.gov.tw/001/Upload/463/relfile/10980/236912/表8　工業及服務業四等分位組分界點之全年總薪資-全體受僱員工按特性別分.xlsx",
+            "https://ws.dgbas.gov.tw/001/Upload/463/relfile/10980/236912/表7　工業及服務業四等分位組分界點之全年總薪資-本國籍全時受僱員工按特性別分.xlsx",
+            "https://ws.dgbas.gov.tw/001/Upload/463/relfile/10980/236912/表4　工業及服務業十等分位組分界點之全年總薪資-全體受僱員工.xlsx",
+        ],
         113: [
             "https://ws.dgbas.gov.tw/001/Upload/463/relfile/10980/235514/表3　工業及服務業全年總薪資中位數－全體受僱員工按特性別分.xlsx",
             "https://ws.dgbas.gov.tw/001/Upload/463/relfile/10980/235514/表4　工業及服務業全年總薪資中位數－本國籍全時受僱員工按特性別分.xlsx",
@@ -2201,202 +2321,50 @@ def df_工業及服務業受僱員工全年總薪資中位數及分布統計結�
     df_四等分位組分界點之全年總薪資_本國籍全時受僱員工按特性別分_集合 = {}
     df_十等分位組分界點之全年總薪資_全體受僱員工_集合 = []
     for year, url_list in urls.items():
-        df_總薪資中位數_全體受僱員工按特性別分 = []
         if url_list[0]:
-            for i in range(0, 2):
-                data = read_excel_with_cache(
-                    EXTRA_DATA_DIR / key / f"總薪資中位數_全體受僱員工按特性別分_{year}.xlsx.gz",
-                    url_list[0],
-                    lambda excel_bytes: pd.read_excel(
-                        excel_bytes,
-                        engine="calamine",
-                        skiprows=3,
-                        nrows=45,
-                        usecols=range(0, 12),
-                        sheet_name=i,
-                    ),
-                )
-                data = data.rename(columns={"Unnamed: 0": "特性"})
-                data = data.dropna().set_index("特性")
-                data = data.filter(regex=r"^\d+年$", axis=1)
-                data.columns = [int(col.split("年")[0]) + 1911 for col in data.columns]  # 轉西元
-                data = data.replace("- |-", np.nan, regex=True)
-
-                df_總薪資中位數_全體受僱員工按特性別分.append(data)
-
-            df_總薪資中位數_全體受僱員工按特性別分 = pd.concat(
-                df_總薪資中位數_全體受僱員工按特性別分
-            )
-            df_總薪資中位數_全體受僱員工按特性別分 *= 10000
-            df_總薪資中位數_全體受僱員工按特性別分 = df_總薪資中位數_全體受僱員工按特性別分.astype(
-                float
+            df_總薪資中位數_全體受僱員工按特性別分 = _parse_median_sheets(
+                EXTRA_DATA_DIR / key / f"總薪資中位數_全體受僱員工按特性別分_{year}.xlsx.gz",
+                url_list[0],
             )
             df_總薪資中位數_全體受僱員工按特性別分_集合.append(
                 df_總薪資中位數_全體受僱員工按特性別分
             )
 
         if url_list[1]:
-            df_總薪資中位數_本國籍全時受僱員工按特性別分 = []
-            for i in range(0, 2):
-                data = read_excel_with_cache(
-                    EXTRA_DATA_DIR
-                    / key
-                    / f"總薪資中位數_本國籍全時受僱員工按特性別分_{year}.xlsx.gz",
-                    url_list[1],
-                    lambda excel_bytes: pd.read_excel(
-                        excel_bytes,
-                        engine="calamine",
-                        skiprows=3,
-                        nrows=45,
-                        usecols=range(0, 7),
-                        sheet_name=i,
-                    ),
-                )
-                data = data.rename(columns={"Unnamed: 0": "特性"})
-                data = data.dropna().set_index("特性")
-                data = data.filter(regex=r"^\d+年$", axis=1)
-                data.columns = [int(col.split("年")[0]) + 1911 for col in data.columns]  # 轉西元
-                data = data.replace("- |-", np.nan, regex=True)
-
-                df_總薪資中位數_本國籍全時受僱員工按特性別分.append(data)
-
-            df_總薪資中位數_本國籍全時受僱員工按特性別分 = pd.concat(
-                df_總薪資中位數_本國籍全時受僱員工按特性別分
-            )
-            df_總薪資中位數_本國籍全時受僱員工按特性別分 *= 10000
-            df_總薪資中位數_本國籍全時受僱員工按特性別分 = (
-                df_總薪資中位數_本國籍全時受僱員工按特性別分.astype(float)
+            df_總薪資中位數_本國籍全時受僱員工按特性別分 = _parse_median_sheets(
+                EXTRA_DATA_DIR / key / f"總薪資中位數_本國籍全時受僱員工按特性別分_{year}.xlsx.gz",
+                url_list[1],
             )
             df_總薪資中位數_本國籍全時受僱員工按特性別分_集合.append(
                 df_總薪資中位數_本國籍全時受僱員工按特性別分
             )
 
         if url_list[2]:
-            df_四等分位組分界點之全年總薪資_全體受僱員工按特性別分 = []
-            for i in range(0, 2):
-                data = read_excel_with_cache(
-                    EXTRA_DATA_DIR
-                    / key
-                    / f"四等分位組分界點之全年總薪資_全體受僱員工按特性別分_{year}.xlsx.gz",
-                    url_list[2],
-                    lambda excel_bytes: pd.read_excel(
-                        excel_bytes,
-                        engine="calamine",
-                        skiprows=4,
-                        nrows=45,
-                        usecols=range(0, 20),
-                        sheet_name=i,
-                    ),
-                )
-                data = data.dropna(axis="columns", how="all")
-                data = data.rename(
-                    columns={
-                        "Unnamed: 0": "特性",
-                        "Unnamed: 4": "Q1",
-                        "(中位數)": "中位數",
-                        "Unnamed: 12": "Q3",
-                        "Unnamed: 19": "平均",
-                    },
-                )
-                data.columns = [col.strip() for col in data.columns]
-                data = (
-                    data.set_index("特性")
-                    .T.drop_duplicates()
-                    .T.dropna(axis="index", how="all")[["Q1", "中位數", "Q3", "平均"]]
-                )
-
-                df_四等分位組分界點之全年總薪資_全體受僱員工按特性別分.append(data)
-
-            df_四等分位組分界點之全年總薪資_全體受僱員工按特性別分 = pd.concat(
-                df_四等分位組分界點之全年總薪資_全體受僱員工按特性別分
-            )
-            df_四等分位組分界點之全年總薪資_全體受僱員工按特性別分 *= 10000
-            df_四等分位組分界點之全年總薪資_全體受僱員工按特性別分 = (
-                df_四等分位組分界點之全年總薪資_全體受僱員工按特性別分.astype(int)
+            df_四等分位組分界點之全年總薪資_全體受僱員工按特性別分 = _parse_quartile_sheets(
+                EXTRA_DATA_DIR
+                / key
+                / f"四等分位組分界點之全年總薪資_全體受僱員工按特性別分_{year}.xlsx.gz",
+                url_list[2],
             )
             df_四等分位組分界點之全年總薪資_全體受僱員工按特性別分_集合[year + 1911] = (
                 df_四等分位組分界點之全年總薪資_全體受僱員工按特性別分
             )
 
         if url_list[3]:
-            df_四等分位組分界點之全年總薪資_本國籍全時受僱員工按特性別分 = []
-            for i in range(0, 2):
-                data = read_excel_with_cache(
-                    EXTRA_DATA_DIR
-                    / key
-                    / f"四等分位組分界點之全年總薪資_本國籍全時受僱員工按特性別分_{year}.xlsx.gz",
-                    url_list[3],
-                    lambda excel_bytes: pd.read_excel(
-                        excel_bytes,
-                        engine="calamine",
-                        skiprows=4,
-                        nrows=45,
-                        usecols=range(0, 20),
-                        sheet_name=i,
-                    ),
-                )
-                data = data.dropna(axis="columns", how="all")
-                data = data.rename(
-                    columns={
-                        "Unnamed: 0": "特性",
-                        "Unnamed: 4": "Q1",
-                        "(中位數)": "中位數",
-                        "Unnamed: 12": "Q3",
-                        "Unnamed: 19": "平均",
-                    },
-                )
-                data.columns = [col.strip() for col in data.columns]
-                data = (
-                    data.set_index("特性")
-                    .T.drop_duplicates()
-                    .T.dropna(axis="index", how="all")[["Q1", "中位數", "Q3", "平均"]]
-                )
-
-                df_四等分位組分界點之全年總薪資_本國籍全時受僱員工按特性別分.append(data)
-
-            df_四等分位組分界點之全年總薪資_本國籍全時受僱員工按特性別分 = pd.concat(
-                df_四等分位組分界點之全年總薪資_本國籍全時受僱員工按特性別分
-            )
-            df_四等分位組分界點之全年總薪資_本國籍全時受僱員工按特性別分 *= 10000
-            df_四等分位組分界點之全年總薪資_本國籍全時受僱員工按特性別分 = (
-                df_四等分位組分界點之全年總薪資_本國籍全時受僱員工按特性別分.astype(int)
+            df_四等分位組分界點之全年總薪資_本國籍全時受僱員工按特性別分 = _parse_quartile_sheets(
+                EXTRA_DATA_DIR
+                / key
+                / f"四等分位組分界點之全年總薪資_本國籍全時受僱員工按特性別分_{year}.xlsx.gz",
+                url_list[3],
             )
             df_四等分位組分界點之全年總薪資_本國籍全時受僱員工按特性別分_集合[year + 1911] = (
                 df_四等分位組分界點之全年總薪資_本國籍全時受僱員工按特性別分
             )
 
         if url_list[4]:
-            df_十等分位組分界點之全年總薪資_全體受僱員工 = []
-            data = read_excel_with_cache(
+            df_十等分位組分界點之全年總薪資_全體受僱員工 = _parse_decile_sheet(
                 EXTRA_DATA_DIR / key / f"十等分位組分界點之全年總薪資_全體受僱員工_{year}.xlsx.gz",
                 url_list[4],
-                lambda excel_bytes: pd.read_excel(
-                    excel_bytes,
-                    engine="calamine",
-                    skiprows=4,
-                    nrows=11,
-                    usecols=range(0, 20),
-                    sheet_name=0,
-                ),
-            )
-            data = data.dropna(axis="columns", how="all")
-            data = data.rename(
-                columns={
-                    "Unnamed: 0": "年",
-                },
-            )
-            data.columns = [col.strip() for col in data.columns]
-            data = (
-                data.set_index("年")
-                .T.drop_duplicates()
-                .T.dropna(axis="index", how="all")[["D" + str(i) for i in range(1, 10)]]
-            )
-            data.index = [int(i.split("年")[0]) + 1911 for i in data.index]  # 轉西元
-
-            df_十等分位組分界點之全年總薪資_全體受僱員工 = data
-            df_十等分位組分界點之全年總薪資_全體受僱員工 *= 10000
-            df_十等分位組分界點之全年總薪資_全體受僱員工 = (
-                df_十等分位組分界點之全年總薪資_全體受僱員工.astype(int)
             )
             df_十等分位組分界點之全年總薪資_全體受僱員工_集合.append(
                 df_十等分位組分界點之全年總薪資_全體受僱員工
